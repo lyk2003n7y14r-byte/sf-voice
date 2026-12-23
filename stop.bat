@@ -1,4 +1,3 @@
 @echo off
 chcp 65001 >nul
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*sf_voice.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-echo 已停止硅基语音听写。
+powershell -NoProfile -Command "$script = [IO.Path]::GetFullPath((Join-Path '%~dp0' 'sf_voice.py')); $procs = Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -and $_.CommandLine.IndexOf($script, [StringComparison]::OrdinalIgnoreCase) -ge 0 }; if ($procs) { $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; Write-Host ('已停止 ' + @($procs).Count + ' 个 sf-voice 进程。') } else { Write-Host '未发现当前目录的 sf-voice 进程。' }"

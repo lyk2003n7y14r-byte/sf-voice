@@ -42,6 +42,7 @@ DEFAULT_CONFIG = {
     "sound_cue": True,
     "show_pill": True,
     "restore_clipboard": True,
+    "auto_copy_on_fail": False,
     "strip_emoji": False,
     "retry_mode": "long_auto",  # long_auto | short_auto | manual
     "use_system_proxy": False,
@@ -113,8 +114,11 @@ HWND_TOPMOST = -1
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_RETURN = 0x0D
 VK_CONTROL = 0x11
 VK_V = 0x56
+PENDING_PASTE_TTL = 60.0
 
 # Fix 64-bit pointer return/arg types for clipboard APIs
 kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
@@ -137,6 +141,12 @@ user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
 user32.SetClipboardData.restype = wt.HANDLE
 user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
 user32.IsClipboardFormatAvailable.restype = wt.BOOL
+user32.GetClipboardSequenceNumber.argtypes = []
+user32.GetClipboardSequenceNumber.restype = wt.DWORD
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = wt.SHORT
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -176,54 +186,129 @@ def acquire_single_instance_mutex(name="Global\\SfVoiceTrayMutex_v1"):
     return handle
 
 
-def get_clipboard_text():
+def _read_clipboard_snapshot():
+    """返回 (status, text, seq)：status 为 'text' | 'non_text' | 'empty' | 'error'。"""
     for _ in range(5):
         if user32.OpenClipboard(None):
             try:
+                seq = int(user32.GetClipboardSequenceNumber())
                 if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-                    return None
+                    has_any = bool(user32.EnumClipboardFormats(0)) if hasattr(user32, "EnumClipboardFormats") else False
+                    return ("non_text" if has_any else "empty"), None, seq
                 hdata = user32.GetClipboardData(CF_UNICODETEXT)
                 if not hdata:
-                    return None
+                    return "error", None, seq
                 ptr = kernel32.GlobalLock(hdata)
                 if not ptr:
-                    return None
+                    return "error", None, seq
                 try:
-                    return ctypes.wstring_at(ptr)
+                    return "text", ctypes.wstring_at(ptr), seq
                 finally:
                     kernel32.GlobalUnlock(hdata)
             finally:
                 user32.CloseClipboard()
         time.sleep(0.02)
-    return None
+    return "error", None, 0
+
+
+def get_clipboard_text():
+    status, text, _ = _read_clipboard_snapshot()
+    return text if status == "text" else None
+
+
+def _write_clipboard_text_locked(text: str) -> bool:
+    """调用方必须已持有 OpenClipboard。"""
+    data = (text + "\0").encode("utf-16-le")
+    user32.EmptyClipboard()
+    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not hmem:
+        return False
+    ptr = kernel32.GlobalLock(hmem)
+    if not ptr:
+        kernel32.GlobalFree(hmem)
+        return False
+    ctypes.memmove(ptr, data, len(data))
+    kernel32.GlobalUnlock(hmem)
+    if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+        kernel32.GlobalFree(hmem)
+        return False
+    return True
 
 
 def set_clipboard_text(text: str) -> bool:
-    data = (text + "\0").encode("utf-16-le")
     for _ in range(5):
         if user32.OpenClipboard(None):
             try:
-                user32.EmptyClipboard()
-                hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-                if not hmem:
-                    return False
-                ptr = kernel32.GlobalLock(hmem)
-                if not ptr:
-                    kernel32.GlobalFree(hmem)
-                    return False
-                ctypes.memmove(ptr, data, len(data))
-                kernel32.GlobalUnlock(hmem)
-                if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
-                    kernel32.GlobalFree(hmem)
-                    return False
-                return True
+                return _write_clipboard_text_locked(text)
             finally:
                 user32.CloseClipboard()
         time.sleep(0.02)
     return False
 
 
-def send_ctrl_v():
+def _set_clipboard_text_with_seq(text: str) -> tuple[bool, int]:
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            try:
+                if _write_clipboard_text_locked(text):
+                    return True, int(user32.GetClipboardSequenceNumber())
+                return False, 0
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.02)
+    return False, 0
+
+
+def send_unicode_text(text: str, check_can_paste=None) -> str:
+    """不碰剪贴板，通过 SendInput(KEYEVENTF_UNICODE) 直接注入文本（含 emoji UTF-16 代理对）。
+    返回 'ok' | 'cancelled' | 'focus_changed' | 'partial' | 'send_error'。
+    """
+    if not text:
+        return "ok"
+    if check_can_paste is not None:
+        reason = check_can_paste()
+        if reason:
+            return reason
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    events: list[tuple[int, int, int]] = []  # (wVk, wScan, dwFlags)
+    for ch in normalized:
+        if ch == "\n":
+            events.append((VK_RETURN, 0, 0))
+            events.append((VK_RETURN, 0, KEYEVENTF_KEYUP))
+        else:
+            raw = ch.encode("utf-16-le")
+            units = struct.unpack(f"<{len(raw) // 2}H", raw)
+            for u in units:
+                events.append((0, u, KEYEVENTF_UNICODE))
+                events.append((0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+
+    if not events:
+        return "ok"
+
+    # 分批注入（每批最多 64 个事件 = 32 个代码单元），方便中途响应取消/切窗
+    batch_size = 64
+    sent_total = 0
+    for i in range(0, len(events), batch_size):
+        if check_can_paste is not None and sent_total > 0:
+            reason = check_can_paste()
+            if reason:
+                log.warning("Unicode 注入中途中断 (%s, sent=%d/%d)", reason, sent_total, len(events))
+                return "partial"
+        chunk = events[i : i + batch_size]
+        inputs = (INPUT * len(chunk))()
+        for idx, (vk, scan, flags) in enumerate(chunk):
+            inputs[idx].type = INPUT_KEYBOARD
+            inputs[idx].union.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+        sent = int(user32.SendInput(len(chunk), ctypes.byref(inputs), ctypes.sizeof(INPUT)))
+        sent_total += sent
+        if sent != len(chunk):
+            log.warning("Unicode SendInput 未完整注入 (sent=%d/%d, total=%d/%d)", sent, len(chunk), sent_total, len(events))
+            return "partial" if sent_total > 0 else "send_error"
+    return "ok"
+
+
+def send_ctrl_v() -> bool:
     inputs = (INPUT * 4)()
     # Ctrl down
     inputs[0].type = INPUT_KEYBOARD
@@ -237,26 +322,82 @@ def send_ctrl_v():
     # Ctrl up
     inputs[3].type = INPUT_KEYBOARD
     inputs[3].union.ki = KEYBDINPUT(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0, 0)
-    user32.SendInput(4, ctypes.byref(inputs), ctypes.sizeof(INPUT))
-
-
-def paste_text_at_cursor(text: str, restore_clipboard: bool = True):
-    prev = get_clipboard_text() if restore_clipboard else None
-    if not set_clipboard_text(text):
-        log.error("写入剪贴板失败")
+    sent = int(user32.SendInput(4, ctypes.byref(inputs), ctypes.sizeof(INPUT)))
+    if sent != 4:
+        log.warning("SendInput 未完整注入 (sent=%d/4)", sent)
+        if 0 < sent < 4:
+            # 尽力释放可能残留的 Ctrl 按键
+            rel = (INPUT * 1)()
+            rel[0].type = INPUT_KEYBOARD
+            rel[0].union.ki = KEYBDINPUT(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0, 0)
+            user32.SendInput(1, ctypes.byref(rel), ctypes.sizeof(INPUT))
         return False
+    return True
+
+
+def paste_text_at_cursor(text: str, restore_clipboard: bool = True, check_can_paste=None) -> str:
+    """返回 'ok' | 'cancelled' | 'focus_changed' | 'clip_error' | 'send_error'。"""
+    if check_can_paste is not None:
+        reason = check_can_paste()
+        if reason:
+            return reason
+
+    prev_status, prev_text = "empty", None
+    if restore_clipboard:
+        prev_status, prev_text, _ = _read_clipboard_snapshot()
+
+    ok, expected_seq = _set_clipboard_text_with_seq(text)
+    if not ok:
+        log.error("写入剪贴板失败")
+        return "clip_error"
+
     # Tiny delay so target window sees clipboard update
     time.sleep(0.04)
-    send_ctrl_v()
-    if restore_clipboard and prev is not None:
+
+    if check_can_paste is not None:
+        reason = check_can_paste()
+        if reason:
+            # 已写入剪贴板但取消/切窗：若原为文本且序列号未变，尽力立即恢复
+            if restore_clipboard and prev_status == "text" and prev_text is not None:
+                _restore_if_unchanged(expected_seq, text, prev_text)
+            return reason
+
+    if not send_ctrl_v():
+        return "send_error"
+
+    if restore_clipboard and prev_status == "text" and prev_text is not None:
         def _restore():
             time.sleep(0.32)
-            # Only restore if our pasted text is still there
-            cur = get_clipboard_text()
-            if cur == text:
-                set_clipboard_text(prev)
+            _restore_if_unchanged(expected_seq, text, prev_text)
         threading.Thread(target=_restore, daemon=True).start()
-    return True
+    return "ok"
+
+
+def _restore_if_unchanged(expected_seq: int, expected_text: str, prev_text: str):
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            try:
+                cur_seq = int(user32.GetClipboardSequenceNumber())
+                if cur_seq != expected_seq:
+                    return
+                if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                    return
+                hdata = user32.GetClipboardData(CF_UNICODETEXT)
+                if not hdata:
+                    return
+                ptr = kernel32.GlobalLock(hdata)
+                if not ptr:
+                    return
+                try:
+                    cur = ctypes.wstring_at(ptr)
+                finally:
+                    kernel32.GlobalUnlock(hdata)
+                if cur == expected_text:
+                    _write_clipboard_text_locked(prev_text)
+                return
+            finally:
+                user32.CloseClipboard()
+        time.sleep(0.02)
 
 
 def make_window_noactivate(hwnd: int):
@@ -279,13 +420,51 @@ def apply_rounded_region(hwnd: int, w: int, h: int, radius: int = 12):
 
 
 # -------------------- Config --------------------
+_VALID_RETRY_MODES = {k for k, _ in RETRY_MODE_OPTIONS}
+
+
+def _safe_float(val, default: float, lo: float, hi: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if num != num or num < lo or num > hi:
+        return default
+    return num
+
+
+def _sanitize_config(cfg: dict) -> dict:
+    out = dict(DEFAULT_CONFIG)
+    if isinstance(cfg, dict):
+        out.update(cfg)
+    if out.get("mode") not in MODE_LABELS:
+        out["mode"] = DEFAULT_CONFIG["mode"]
+    if out.get("retry_mode") not in _VALID_RETRY_MODES:
+        out["retry_mode"] = DEFAULT_CONFIG["retry_mode"]
+    api_url = str(out.get("api_url") or "").strip()
+    if not api_url.startswith(("http://", "https://")):
+        api_url = DEFAULT_CONFIG["api_url"]
+    out["api_url"] = api_url
+    model = str(out.get("model") or "").strip()
+    out["model"] = model or DEFAULT_CONFIG["model"]
+    out["api_key"] = str(out.get("api_key") or "")
+    out["min_seconds"] = _safe_float(out.get("min_seconds"), DEFAULT_CONFIG["min_seconds"], 0.05, 10.0)
+    out["max_seconds"] = _safe_float(out.get("max_seconds"), DEFAULT_CONFIG["max_seconds"], 5.0, 600.0)
+    if out["max_seconds"] < out["min_seconds"]:
+        out["max_seconds"] = max(out["min_seconds"], DEFAULT_CONFIG["max_seconds"])
+    out["timeout_seconds"] = _safe_float(out.get("timeout_seconds"), DEFAULT_CONFIG["timeout_seconds"], 3.0, 120.0)
+    for bkey in ("sound_cue", "show_pill", "restore_clipboard", "auto_copy_on_fail", "strip_emoji", "use_system_proxy"):
+        out[bkey] = bool(out.get(bkey, DEFAULT_CONFIG[bkey]))
+    return out
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
         try:
             loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                cfg.update(loaded)
+                cfg = _sanitize_config(loaded)
         except Exception as e:
             log.warning("读取配置失败，使用默认值: %s", e)
     else:
@@ -294,13 +473,20 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict):
+    tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
     try:
-        CONFIG_PATH.write_text(
+        tmp_path.write_text(
             json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp_path, CONFIG_PATH)
     except Exception as e:
         log.error("保存配置失败: %s", e)
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
 
 
 # -------------------- Icon Generator --------------------
@@ -331,7 +517,13 @@ _PILL_KEY_COLOR = "#010203"
 _PILL_BG_RGBA = (24, 28, 34, 232)
 
 
-def _make_pill_image(w: int, h: int, fill=(24, 28, 34, 255), chroma=(1, 2, 3, 255)) -> Image.Image:
+def _make_pill_image(
+    w: int,
+    h: int,
+    fill=(24, 28, 34, 255),
+    chroma=(1, 2, 3, 255),
+    bottom_accent=None,
+) -> Image.Image:
     # 4 倍超采样抗锯齿圆角胶囊，只在启动/尺寸变化时画一次，零常驻性能损耗
     scale = 4
     img = Image.new("RGBA", (w * scale, h * scale), chroma)
@@ -342,7 +534,27 @@ def _make_pill_image(w: int, h: int, fill=(24, 28, 34, 255), chroma=(1, 2, 3, 25
         radius=r,
         fill=fill,
     )
+    if bottom_accent is not None:
+        # 仅在底部平直中段画柔和亮条，不碰圆角透明色边缘，避免 Lanczos 混色黑边
+        pad_x = max(r, w * scale // 5)
+        bar_y1 = h * scale - scale - 7
+        bar_y2 = h * scale - scale - 2
+        if w * scale - pad_x > pad_x:
+            d.rounded_rectangle(
+                (pad_x, bar_y1, w * scale - pad_x, bar_y2),
+                radius=3,
+                fill=bottom_accent,
+            )
     return img.resize((w, h), Image.Resampling.LANCZOS)
+
+
+_PILL_FREE_FILL = (20, 44, 34, 255)
+_PILL_FREE_ACCENT = (58, 178, 122, 255)
+_FREE_MODELS = {mid for mid, lbl in MODEL_OPTIONS if "免费" in lbl}
+
+
+def _is_free_model(model_id: str) -> bool:
+    return model_id in _FREE_MODELS
 
 
 class StatusPill:
@@ -382,16 +594,25 @@ class StatusPill:
         )
         canvas.pack()
 
-        bg_cache: dict[tuple[int, int], ImageTk.PhotoImage] = {}
+        bg_cache: dict[tuple[int, int, bool], ImageTk.PhotoImage] = {}
 
-        def get_bg_photo(w: int, h: int) -> ImageTk.PhotoImage:
-            key = (w, h)
+        def get_bg_photo(w: int, h: int, is_free: bool = False) -> ImageTk.PhotoImage:
+            key = (w, h, bool(is_free))
             if key not in bg_cache:
-                img = _make_pill_image(w, h, fill=(24, 28, 34, 255), chroma=(1, 2, 3, 255))
+                if is_free:
+                    img = _make_pill_image(
+                        w,
+                        h,
+                        fill=_PILL_FREE_FILL,
+                        chroma=(1, 2, 3, 255),
+                        bottom_accent=_PILL_FREE_ACCENT,
+                    )
+                else:
+                    img = _make_pill_image(w, h, fill=(24, 28, 34, 255), chroma=(1, 2, 3, 255))
                 bg_cache[key] = ImageTk.PhotoImage(img)
             return bg_cache[key]
 
-        bg_item = canvas.create_image(0, 0, anchor="nw", image=get_bg_photo(self.FIXED_W, self.FIXED_H))
+        bg_item = canvas.create_image(0, 0, anchor="nw", image=get_bg_photo(self.FIXED_W, self.FIXED_H, False))
         dot_item = canvas.create_oval(13, 10, 21, 18, fill="#26A69A", outline="")
         txt_item = canvas.create_text(
             28,
@@ -413,7 +634,7 @@ class StatusPill:
         def poll():
             try:
                 while True:
-                    action, text, color, auto_hide_ms = self.cmd_q.get_nowait()
+                    action, text, color, auto_hide_ms, is_free = self.cmd_q.get_nowait()
                     if action == "quit":
                         root.destroy()
                         return
@@ -434,7 +655,7 @@ class StatusPill:
                         w = min(360, max(76, tw + 36))
                         h = self.FIXED_H
                         canvas.configure(width=w, height=h)
-                        canvas.itemconfigure(bg_item, image=get_bg_photo(w, h))
+                        canvas.itemconfigure(bg_item, image=get_bg_photo(w, h, is_free))
                         canvas.coords(dot_item, 12, (h - 8) // 2, 20, (h + 8) // 2)
                         canvas.coords(txt_item, 26, h // 2)
                         sw = root.winfo_screenwidth()
@@ -453,14 +674,14 @@ class StatusPill:
         root.after(40, poll)
         root.mainloop()
 
-    def show(self, text: str, color: str = "#26A69A", auto_hide_ms: int = 0):
-        self.cmd_q.put(("show", text, color, auto_hide_ms))
+    def show(self, text: str, color: str = "#26A69A", auto_hide_ms: int = 0, is_free: bool = False):
+        self.cmd_q.put(("show", text, color, auto_hide_ms, bool(is_free)))
 
     def hide(self):
-        self.cmd_q.put(("hide", "", "", 0))
+        self.cmd_q.put(("hide", "", "", 0, False))
 
     def quit(self):
-        self.cmd_q.put(("quit", "", "", 0))
+        self.cmd_q.put(("quit", "", "", 0, False))
 
 
 # -------------------- Main App --------------------
@@ -468,11 +689,17 @@ class VoiceApp:
     def __init__(self):
         self.cfg = load_config()
         self.session = requests.Session()
+        self.direct_session = requests.Session()
+        self.direct_session.trust_env = False
         self.state_lock = threading.Lock()
+        self.starting = False
+        self.cancel_start = False
         self.recording = False
         self.busy = False
         self.record_start = 0.0
+        self.rec_id = 0
         self.audio_chunks: list[bytes] = []
+        self.audio_status_flags: list[str] = []
         self.stream = None
         self.stop_event = threading.Event()
         self.pill = StatusPill()
@@ -481,10 +708,15 @@ class VoiceApp:
         self.mouse_listener = None
         self.ralt_down = False
         self.x1_down = False
+        self.f8_down = False
         self.last_text = ""
+        self.pending_paste_text = ""
+        self.pending_paste_expire = 0.0
         self.last_pcm: bytes | None = None
         self.last_duration = 0.0
+        self.last_target_hwnd = 0
         self.req_id = 0
+        self.in_flight = 0
         self.pending_retry = False
         self.retry_level = 0
         self.rec_stop_ev: threading.Event | None = None
@@ -520,62 +752,104 @@ class VoiceApp:
 
     def show_pill(self, text: str, color: str = "#26A69A", auto_hide_ms: int = 0):
         if self.cfg.get("show_pill", True):
-            self.pill.show(text, color, auto_hide_ms)
+            is_free = _is_free_model(self.cfg.get("model", ""))
+            self.pill.show(text, color, auto_hide_ms, is_free=is_free)
 
     def _audio_cb(self, indata, frames, time_info, status):
+        if status:
+            flag = str(status)
+            if len(self.audio_status_flags) < 8:
+                self.audio_status_flags.append(flag)
         if self.recording:
             self.audio_chunks.append(bytes(indata))
 
     def start_recording(self):
         with self.state_lock:
-            if self.recording or self.busy:
+            if self.starting or self.recording or self.busy:
                 return
+            self.starting = True
+            self.cancel_start = False
+            self.pending_retry = False
+            self.retry_level = 0
             self.audio_chunks = []
-            self.recording = True
+            self.audio_status_flags = []
+            self.rec_id += 1
+            my_rec_id = self.rec_id
             self.record_start = time.monotonic()
 
+        stream = None
         try:
-            self.stream = sd.RawInputStream(
+            stream = sd.RawInputStream(
                 samplerate=SAMPLE_RATE,
                 channels=CHANNELS,
                 dtype="int16",
                 blocksize=1024,
                 callback=self._audio_cb,
             )
-            self.stream.start()
+            stream.start()
         except Exception as e:
             log.error("打开麦克风失败: %s", e)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
             with self.state_lock:
+                self.starting = False
+                self.cancel_start = False
                 self.recording = False
                 self.stream = None
             self.beep("err")
             self.show_pill(f"麦克风打不开: {e}", "#E5534B", 2600)
             return
 
+        with self.state_lock:
+            if self.cancel_start or self.rec_id != my_rec_id:
+                self.starting = False
+                self.cancel_start = False
+                aborted = True
+                rec_ev = None
+            else:
+                aborted = False
+                self.starting = False
+                self.recording = True
+                self.stream = stream
+                rec_ev = threading.Event()
+                self.rec_stop_ev = rec_ev
+
+        if aborted:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception as e:
+                log.warning("关闭取消的录音流异常: %s", e)
+            log.info("开麦期间已取消，已释放麦克风")
+            return
+
         self.set_tray_state("recording")
         self.beep("start")
-        rec_ev = threading.Event()
-        self.rec_stop_ev = rec_ev
-        self._start_recording_pulse(rec_ev)
+        self._start_recording_pulse(rec_ev, my_rec_id)
         log.info("开始录音 (mode=%s)", self.cfg.get("mode"))
 
-        # Safety max duration watcher
-        max_s = float(self.cfg.get("max_seconds", 120.0))
-        start_ts = self.record_start
+        # Safety max duration watcher (uses rec_ev so thread exits immediately on stop)
+        max_s = _safe_float(self.cfg.get("max_seconds"), DEFAULT_CONFIG["max_seconds"], 5.0, 600.0)
 
         def _watchdog():
-            time.sleep(max_s)
-            if self.recording and self.record_start == start_ts:
+            if rec_ev.wait(max_s):
+                return
+            with self.state_lock:
+                still_same = self.recording and self.rec_id == my_rec_id
+            if still_same:
                 log.info("达到最大录音时长 %.0fs，自动停止", max_s)
                 self.stop_and_transcribe()
 
         threading.Thread(target=_watchdog, daemon=True).start()
 
-    def _start_recording_pulse(self, stop_ev: threading.Event):
+    def _start_recording_pulse(self, stop_ev: threading.Event, rec_id: int):
         colors = ("#FF4D4F", "#8A2C30")
         def _pulse():
             i = 0
-            while not stop_ev.is_set() and self.recording:
+            while not stop_ev.is_set() and self.recording and self.rec_id == rec_id:
                 self.show_pill("录音中", colors[i % 2], 0)
                 i += 1
                 stop_ev.wait(0.48)
@@ -583,17 +857,23 @@ class VoiceApp:
 
     def stop_and_transcribe(self):
         with self.state_lock:
+            if self.starting:
+                self.cancel_start = True
+                return
             if not self.recording:
                 return
             self.recording = False
             self.busy = True
             self.req_id += 1
             my_req_id = self.req_id
-            duration = time.monotonic() - self.record_start
+            wall_duration = time.monotonic() - self.record_start
             chunks = self.audio_chunks
             self.audio_chunks = []
+            status_flags = list(self.audio_status_flags)
+            self.audio_status_flags = []
             stream = self.stream
             self.stream = None
+            target_hwnd = int(user32.GetForegroundWindow() or 0)
             if self.rec_stop_ev is not None:
                 self.rec_stop_ev.set()
                 self.rec_stop_ev = None
@@ -605,9 +885,14 @@ class VoiceApp:
             except Exception as e:
                 log.warning("关闭录音流异常: %s", e)
 
-        min_s = float(self.cfg.get("min_seconds", 0.35))
-        if duration < min_s or not chunks:
-            log.info("录音过短 (%.2fs)，已忽略", duration)
+        if status_flags:
+            log.warning("录音流状态异常: %s", ", ".join(status_flags))
+
+        pcm_bytes = b"".join(chunks)
+        pcm_duration = len(pcm_bytes) / float(SAMPLE_RATE * CHANNELS * 2) if pcm_bytes else 0.0
+        min_s = _safe_float(self.cfg.get("min_seconds"), DEFAULT_CONFIG["min_seconds"], 0.05, 10.0)
+        if pcm_duration < min_s or not pcm_bytes:
+            log.info("录音过短 (pcm=%.2fs, wall=%.2fs)，已忽略", pcm_duration, wall_duration)
             with self.state_lock:
                 if self.req_id == my_req_id:
                     self.busy = False
@@ -615,11 +900,24 @@ class VoiceApp:
             self.pill.hide()
             return
 
+        # 原子保存本次音频，避免在后台线程启动前被取消导致重发上一句或无音频
+        with self.state_lock:
+            if self.req_id == my_req_id:
+                self.last_pcm = pcm_bytes
+                self.last_duration = pcm_duration
+                self.last_target_hwnd = target_hwnd
+            else:
+                return
+
         self.beep("stop")
         self.set_tray_state("busy")
         self.show_pill("识别中", "#4A90E2", 0)
 
-        threading.Thread(target=self._do_transcribe, args=(b"".join(chunks), duration, my_req_id), daemon=True).start()
+        threading.Thread(
+            target=self._do_transcribe,
+            args=(pcm_bytes, pcm_duration, my_req_id, target_hwnd),
+            daemon=True,
+        ).start()
 
     def _build_wav_bytes(self, pcm_bytes: bytes) -> io.BytesIO:
         buf = io.BytesIO()
@@ -648,7 +946,7 @@ class VoiceApp:
         api_url = self.cfg.get("api_url", DEFAULT_CONFIG["api_url"])
         model = self.cfg.get("model", DEFAULT_CONFIG["model"])
         use_proxy = bool(self.cfg.get("use_system_proxy", False))
-        proxies = None if use_proxy else {"http": None, "https": None}
+        sess = self.session if use_proxy else self.direct_session
         max_attempts = 1 if self.cfg.get("retry_mode", "long_auto") == "manual" else 2
 
         last_err = None
@@ -660,14 +958,14 @@ class VoiceApp:
             if attempt == 1 and status_ref is not None:
                 status_ref[0] = "重试中"
                 status_ref[1] = "#D29922"
+            t_req = time.monotonic()
             try:
-                r = self.session.post(
+                r = sess.post(
                     api_url,
                     headers={"Authorization": f"Bearer {api_key}"},
                     files={"file": ("voice.wav", io.BytesIO(wav_bytes), "audio/wav")},
                     data={"model": model},
                     timeout=timeout,
-                    proxies=proxies,
                 )
                 if r.status_code == 200:
                     return r.json()
@@ -678,16 +976,42 @@ class VoiceApp:
                 if r.status_code in (502, 503, 504):
                     last_err = f"服务繁忙 ({r.status_code})"
                     if attempt + 1 < max_attempts:
-                        time.sleep(0.5)
+                        if self._sleep_unless_cancelled(0.5, req_id):
+                            raise RuntimeError("__CANCELLED__")
                         continue
                     raise RuntimeError(last_err)
                 raise RuntimeError(f"接口报错 HTTP {r.status_code}")
-            except (requests.ConnectionError, requests.Timeout):
-                last_err = f"超时({timeout:.0f}s)"
-                if attempt + 1 < max_attempts:
-                    time.sleep(0.25)
-                    continue
+            except requests.exceptions.SSLError as e:
+                elapsed = time.monotonic() - t_req
+                last_err = f"SSL异常 ({type(e).__name__}, {elapsed:.1f}s)"
+            except requests.exceptions.ProxyError as e:
+                elapsed = time.monotonic() - t_req
+                last_err = f"代理异常 ({type(e).__name__}, {elapsed:.1f}s)"
+            except requests.exceptions.ConnectTimeout:
+                elapsed = time.monotonic() - t_req
+                last_err = f"连接超时 ({elapsed:.1f}s/{timeout:.0f}s)"
+            except requests.exceptions.ReadTimeout:
+                elapsed = time.monotonic() - t_req
+                last_err = f"响应超时 ({elapsed:.1f}s/{timeout:.0f}s)"
+            except requests.exceptions.ConnectionError as e:
+                elapsed = time.monotonic() - t_req
+                last_err = f"连接失败 ({type(e).__name__}, {elapsed:.1f}s)"
+            except requests.exceptions.Timeout:
+                elapsed = time.monotonic() - t_req
+                last_err = f"超时 ({elapsed:.1f}s/{timeout:.0f}s)"
+            if attempt + 1 < max_attempts:
+                if self._sleep_unless_cancelled(0.25, req_id):
+                    raise RuntimeError("__CANCELLED__")
+                continue
         raise RuntimeError(f"网络异常: {last_err}")
+
+    def _sleep_unless_cancelled(self, seconds: float, req_id: int | None) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if req_id is not None and req_id != self.req_id:
+                return True
+            time.sleep(0.05)
+        return req_id is not None and req_id != self.req_id
 
     def _start_wait_ticker(self, t0: float, req_id: int | None, status_ref: list, stop_ev: threading.Event):
         pulse_map = {
@@ -707,12 +1031,13 @@ class VoiceApp:
                 stop_ev.wait(0.48)
         threading.Thread(target=_tick, daemon=True).start()
 
-    def _do_transcribe(self, pcm_bytes: bytes, duration: float, my_req_id: int | None = None):
-        # 只保留最近一段音频在内存（30s ≈ 0.9MB），方便失败后一键重发
-        self.last_pcm = pcm_bytes
-        self.last_duration = duration
+    def _do_transcribe(self, pcm_bytes: bytes, duration: float, my_req_id: int | None = None, target_hwnd: int = 0):
         stop_ev = threading.Event()
-        start_lvl = self.retry_level
+        with self.state_lock:
+            if my_req_id is not None and my_req_id != self.req_id:
+                return
+            self.in_flight += 1
+            start_lvl = self.retry_level
         status_ref = ["重试中" if start_lvl > 0 else "识别中", "#D29922" if start_lvl > 0 else "#4A90E2"]
         try:
             t0 = time.monotonic()
@@ -738,17 +1063,60 @@ class VoiceApp:
             cost = time.monotonic() - t0
             log.info("识别完成 %.2fs -> 耗时 %.2fs -> 字数 %d", duration, cost, len(text))
 
-            self.pending_retry = False
-            self.retry_level = 0
+            with self.state_lock:
+                if my_req_id is not None and my_req_id != self.req_id:
+                    log.info("已丢弃过期请求结果 (req_id=%s)", my_req_id)
+                    return
+                self.pending_retry = False
+                self.retry_level = 0
+                if text:
+                    self.last_text = text
+
             if text:
-                self.last_text = text
-                ok = paste_text_at_cursor(text, bool(self.cfg.get("restore_clipboard", True)))
-                if ok:
+                def _check_paste():
+                    if my_req_id is not None and my_req_id != self.req_id:
+                        return "cancelled"
+                    if target_hwnd:
+                        cur_hwnd = int(user32.GetForegroundWindow() or 0)
+                        if cur_hwnd and cur_hwnd != target_hwnd:
+                            return "focus_changed"
+                    return ""
+
+                res = send_unicode_text(text, check_can_paste=_check_paste)
+                if res == "ok":
+                    with self.state_lock:
+                        self.pending_paste_text = ""
+                        self.pending_paste_expire = 0.0
                     self.beep("done")
-                    self.show_pill("已上屏", "#3FB950", 750)
-                else:
+                    self.show_pill("已发送", "#3FB950", 750)
+                elif res == "cancelled":
+                    log.info("提交前已取消，跳过注入 (req_id=%s)", my_req_id)
+                elif res == "focus_changed":
+                    with self.state_lock:
+                        self.pending_paste_text = text
+                        self.pending_paste_expire = time.monotonic() + PENDING_PASTE_TTL
+                    auto_copied = bool(self.cfg.get("auto_copy_on_fail", False)) and set_clipboard_text(text)
+                    if auto_copied:
+                        log.info("识别期间窗口已切换，已自动写入剪贴板并内存暂存 %.0fs", PENDING_PASTE_TTL)
+                        self.show_pill("已切窗口·已存剪贴板/按热键补写", "#D29922", 3200)
+                    else:
+                        log.info("识别期间窗口已切换，已内存暂存 %.0fs，等待点框后按热键补写", PENDING_PASTE_TTL)
+                        self.show_pill("已切窗口·点框后按热键补写", "#D29922", 3200)
+                    self.beep("done")
+                elif res == "partial":
+                    with self.state_lock:
+                        self.pending_paste_text = ""
+                        self.pending_paste_expire = 0.0
+                    auto_copied = bool(self.cfg.get("auto_copy_on_fail", False)) and set_clipboard_text(text)
                     self.beep("err")
-                    self.show_pill("粘贴失败·可右键打捞", "#E5534B", 2000)
+                    self.show_pill("注入未完成·已存剪贴板" if auto_copied else "注入未完成·可右键打捞", "#E5534B", 2600)
+                else:
+                    with self.state_lock:
+                        self.pending_paste_text = text
+                        self.pending_paste_expire = time.monotonic() + PENDING_PASTE_TTL
+                    auto_copied = bool(self.cfg.get("auto_copy_on_fail", False)) and set_clipboard_text(text)
+                    self.beep("err")
+                    self.show_pill("未注入·已存剪贴板/按热键补写" if auto_copied else "未注入·点框后按热键补写", "#E5534B", 2800)
             else:
                 self.show_pill("未听清", "#D29922", 1000)
         except Exception as e:
@@ -765,16 +1133,41 @@ class VoiceApp:
         finally:
             stop_ev.set()
             with self.state_lock:
+                self.in_flight = max(0, self.in_flight - 1)
                 if my_req_id is None or my_req_id == self.req_id:
                     self.busy = False
                     self.set_tray_state("idle")
 
+    def _flush_pending_paste(self, text: str):
+        # 短暂等待确保焦点稳定
+        time.sleep(0.03)
+        res = send_unicode_text(text)
+        if res == "ok":
+            log.info("已完成待补写文本注入（字数 %d）", len(text))
+            self.beep("done")
+            self.show_pill("已补写", "#3FB950", 900)
+        else:
+            log.warning("待补写文本注入结果: %s", res)
+            self.beep("err")
+            self.show_pill("补写未完成·可右键打捞", "#E5534B", 2400)
+
     def toggle_recording(self):
+        pending_text = ""
         with self.state_lock:
+            is_starting = self.starting
             is_rec = self.recording
             is_busy = self.busy
+            if not is_starting and not is_rec and not is_busy and self.pending_paste_text:
+                if time.monotonic() < self.pending_paste_expire:
+                    pending_text = self.pending_paste_text
+                self.pending_paste_text = ""
+                self.pending_paste_expire = 0.0
             should_retry = self.pending_retry and (self.last_pcm is not None)
-        if is_rec:
+        if is_starting:
+            with self.state_lock:
+                self.cancel_start = True
+            log.info("开麦期间收到停止指令，已标记取消")
+        elif is_rec:
             self.stop_and_transcribe()
         elif is_busy:
             # 识别中再按一下：取消当前等待并保留音频，下次按侧键直接重发
@@ -785,6 +1178,8 @@ class VoiceApp:
             log.info("用户取消当前识别等待，已保留音频待重发")
             self.set_tray_state("idle")
             self.show_pill("已暂停·再按重发", "#D29922", 1800)
+        elif pending_text:
+            threading.Thread(target=self._flush_pending_paste, args=(pending_text,), daemon=True).start()
         elif should_retry:
             self._resend_last_audio()
         else:
@@ -794,7 +1189,9 @@ class VoiceApp:
     def _on_key_press(self, key):
         mode = self.cfg.get("mode", "toggle_f8")
         if mode == "toggle_f8" and key == pk.Key.f8:
-            threading.Thread(target=self.toggle_recording, daemon=True).start()
+            if not self.f8_down:
+                self.f8_down = True
+                threading.Thread(target=self.toggle_recording, daemon=True).start()
         elif mode == "hold_ralt" and key in (pk.Key.alt_r, pk.Key.alt_gr):
             if not self.ralt_down:
                 self.ralt_down = True
@@ -802,7 +1199,9 @@ class VoiceApp:
 
     def _on_key_release(self, key):
         mode = self.cfg.get("mode", "toggle_f8")
-        if mode == "hold_ralt" and key in (pk.Key.alt_r, pk.Key.alt_gr):
+        if mode == "toggle_f8" and key == pk.Key.f8:
+            self.f8_down = False
+        elif mode == "hold_ralt" and key in (pk.Key.alt_r, pk.Key.alt_gr):
             if self.ralt_down:
                 self.ralt_down = False
                 threading.Thread(target=self.stop_and_transcribe, daemon=True).start()
@@ -839,8 +1238,11 @@ class VoiceApp:
 
     # -------------------- Tray Actions --------------------
     def _set_mode(self, mode: str):
-        if self.recording:
+        if self.recording or self.starting:
             self.stop_and_transcribe()
+        self.x1_down = False
+        self.ralt_down = False
+        self.f8_down = False
         self.cfg["mode"] = mode
         save_config(self.cfg)
         log.info("切换模式 -> %s", mode)
@@ -854,7 +1256,10 @@ class VoiceApp:
 
     def _resend_last_audio(self):
         with self.state_lock:
-            if self.recording or self.busy:
+            if self.starting or self.recording or self.busy:
+                return
+            if self.in_flight >= 3:
+                self.show_pill("前序请求仍在结束，稍等一下", "#D29922", 1400)
                 return
             if not self.last_pcm:
                 self.show_pill("暂无上一段语音", "#D29922", 1200)
@@ -865,15 +1270,18 @@ class VoiceApp:
             my_req_id = self.req_id
             pcm = self.last_pcm
             dur = self.last_duration
+            hwnd = self.last_target_hwnd
         self.set_tray_state("busy")
         self.show_pill("重发中", "#4A90E2", 0)
-        threading.Thread(target=self._do_transcribe, args=(pcm, dur, my_req_id), daemon=True).start()
+        threading.Thread(target=self._do_transcribe, args=(pcm, dur, my_req_id, hwnd), daemon=True).start()
 
     def _discard_retry(self):
         with self.state_lock:
             self.pending_retry = False
             self.retry_level = 0
-        self.show_pill("已放弃重发·下次录新句", "#26A69A", 1400)
+            self.pending_paste_text = ""
+            self.pending_paste_expire = 0.0
+        self.show_pill("已放弃重发/补写·下次录新句", "#26A69A", 1400)
 
     def _copy_last_text(self):
         if not self.last_text:
@@ -891,6 +1299,13 @@ class VoiceApp:
         short = label.split("（")[0]
         self.show_pill(f"已切：{short}", "#26A69A", 1400)
 
+    def _set_auto_copy_on_fail(self, enabled: bool):
+        self.cfg["auto_copy_on_fail"] = enabled
+        save_config(self.cfg)
+        msg = "未上屏兜底：自动写入剪贴板" if enabled else "未上屏兜底：仅手动打捞（不碰剪贴板）"
+        log.info("切换未上屏兜底 -> %s", "auto_copy" if enabled else "manual")
+        self.show_pill(msg, "#26A69A", 1600)
+
     def _set_restore_clipboard(self, restore: bool):
         self.cfg["restore_clipboard"] = restore
         save_config(self.cfg)
@@ -900,6 +1315,9 @@ class VoiceApp:
     def _toggle_option(self, key: str, label: str):
         self.cfg[key] = not bool(self.cfg.get(key, True))
         save_config(self.cfg)
+        if key == "show_pill" and not self.cfg[key]:
+            self.pill.hide()
+            return
         state_txt = "开" if self.cfg[key] else "关"
         self.show_pill(f"{label}：{state_txt}", "#26A69A", 1200)
 
@@ -976,18 +1394,18 @@ class VoiceApp:
                 pystray.Menu(*[retry_item(k, lbl) for k, lbl in RETRY_MODE_OPTIONS]),
             ),
             pystray.MenuItem(
-                "粘贴后剪贴板",
+                "未上屏兜底（成功时不碰剪贴板）",
                 pystray.Menu(
                     pystray.MenuItem(
-                        "恢复原剪贴板（贴空了右键打捞）",
-                        lambda icon, item: self._set_restore_clipboard(True),
-                        checked=lambda item: bool(self.cfg.get("restore_clipboard", True)),
+                        "手动打捞（不自动写剪贴板）",
+                        lambda icon, item: self._set_auto_copy_on_fail(False),
+                        checked=lambda item: not bool(self.cfg.get("auto_copy_on_fail", False)),
                         radio=True,
                     ),
                     pystray.MenuItem(
-                        "自动留存识别结果（可直接 Ctrl+V）",
-                        lambda icon, item: self._set_restore_clipboard(False),
-                        checked=lambda item: not bool(self.cfg.get("restore_clipboard", True)),
+                        "未上屏时自动写入剪贴板（可直接 Ctrl+V）",
+                        lambda icon, item: self._set_auto_copy_on_fail(True),
+                        checked=lambda item: bool(self.cfg.get("auto_copy_on_fail", False)),
                         radio=True,
                     ),
                 ),
@@ -1095,15 +1513,15 @@ def run_selftest() -> int:
         wf.setsampwidth(2)
         wf.setframerate(SAMPLE_RATE)
         wf.writeframes(pcm)
-    proxies = None if cfg.get("use_system_proxy", False) else {"http": None, "https": None}
+    sess = requests.Session()
+    sess.trust_env = bool(cfg.get("use_system_proxy", False))
     t0 = time.monotonic()
-    r = requests.post(
+    r = sess.post(
         cfg["api_url"],
         headers={"Authorization": f"Bearer {cfg['api_key']}"},
         files={"file": ("selftest.wav", io.BytesIO(buf.getvalue()), "audio/wav")},
         data={"model": cfg["model"]},
         timeout=15,
-        proxies=proxies,
     )
     ms = int((time.monotonic() - t0) * 1000)
     print(f"API 连通检查: HTTP {r.status_code} ({ms} ms)")
