@@ -43,6 +43,7 @@ DEFAULT_CONFIG = {
     "show_pill": True,
     "restore_clipboard": True,
     "strip_emoji": False,
+    "retry_mode": "long_auto",  # long_auto | short_auto | manual
     "use_system_proxy": False,
     "min_seconds": 0.35,
     "max_seconds": 120.0,
@@ -60,6 +61,12 @@ MODEL_OPTIONS = [
     ("FunAudioLLM/SenseVoiceSmall", "SenseVoiceSmall（免费）"),
     ("Qwen/Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B（约¥0.79/时）"),
     ("XingChenAGI/XingChenASR-V3.2-Ultra", "XingChenASR-V3.2-Ultra（约¥0.60/时）"),
+]
+
+RETRY_MODE_OPTIONS = [
+    ("long_auto", "长等待 · 自动重发（14s→28s→60s）"),
+    ("short_auto", "短等待 · 自动重发（6s→12s→25s）"),
+    ("manual", "不自动重发（手动重发，30s→60s）"),
 ]
 
 SAMPLE_RATE = 16000
@@ -625,13 +632,14 @@ class VoiceApp:
         return buf
 
     def _calc_timeout(self, duration: float, level: int = 0) -> float:
-        # 基于 38 条实测日志：P50=0.92s、P75=2.95s、P90=12.55s，耗时几乎与语音长度无关（纯队列抖动）
-        # 因此改为：首次 14s（覆盖 >90% 请求）→ 自动重试 28s → 手动再重发封顶 60s
-        if level <= 0:
-            return 14.0
-        if level == 1:
-            return 28.0
-        return 60.0
+        rm = self.cfg.get("retry_mode", "long_auto")
+        if rm == "short_auto":
+            seq = (6.0, 12.0, 25.0)
+        elif rm == "manual":
+            seq = (30.0, 60.0, 60.0)
+        else:  # long_auto
+            seq = (14.0, 28.0, 60.0)
+        return seq[min(max(0, level), 2)]
 
     def _post_audio(self, wav_bytes: bytes, base_duration: float = 5.0, start_level: int = 0, req_id: int | None = None, status_ref: list | None = None) -> dict:
         api_key = (self.cfg.get("api_key") or "").strip()
@@ -641,9 +649,10 @@ class VoiceApp:
         model = self.cfg.get("model", DEFAULT_CONFIG["model"])
         use_proxy = bool(self.cfg.get("use_system_proxy", False))
         proxies = None if use_proxy else {"http": None, "https": None}
+        max_attempts = 1 if self.cfg.get("retry_mode", "long_auto") == "manual" else 2
 
         last_err = None
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             if req_id is not None and req_id != self.req_id:
                 raise RuntimeError("__CANCELLED__")
             cur_level = start_level + attempt
@@ -668,14 +677,14 @@ class VoiceApp:
                     raise RuntimeError("API Key 无效或未实名（401）")
                 if r.status_code in (502, 503, 504):
                     last_err = f"服务繁忙 ({r.status_code})"
-                    if attempt == 0:
+                    if attempt + 1 < max_attempts:
                         time.sleep(0.5)
                         continue
                     raise RuntimeError(last_err)
                 raise RuntimeError(f"接口报错 HTTP {r.status_code}")
             except (requests.ConnectionError, requests.Timeout):
                 last_err = f"超时({timeout:.0f}s)"
-                if attempt == 0:
+                if attempt + 1 < max_attempts:
                     time.sleep(0.25)
                     continue
         raise RuntimeError(f"网络异常: {last_err}")
@@ -875,6 +884,13 @@ class VoiceApp:
         else:
             self.show_pill("复制失败", "#E5534B", 1500)
 
+    def _set_retry_mode(self, mode_key: str, label: str):
+        self.cfg["retry_mode"] = mode_key
+        save_config(self.cfg)
+        log.info("切换重试策略 -> %s", mode_key)
+        short = label.split("（")[0]
+        self.show_pill(f"已切：{short}", "#26A69A", 1400)
+
     def _set_restore_clipboard(self, restore: bool):
         self.cfg["restore_clipboard"] = restore
         save_config(self.cfg)
@@ -929,6 +945,14 @@ class VoiceApp:
                 radio=True,
             )
 
+        def retry_item(mode_key, label):
+            return pystray.MenuItem(
+                label,
+                lambda icon, item: self._set_retry_mode(mode_key, label),
+                checked=lambda item: self.cfg.get("retry_mode", "long_auto") == mode_key,
+                radio=True,
+            )
+
         return pystray.Menu(
             pystray.MenuItem("开始 / 停止录音", lambda icon, item: self.toggle_recording(), default=True),
             pystray.MenuItem("复制上一句结果（打捞）", lambda icon, item: self._copy_last_text()),
@@ -946,6 +970,10 @@ class VoiceApp:
             pystray.MenuItem(
                 "识别模型",
                 pystray.Menu(*[model_item(mid, lbl) for mid, lbl in MODEL_OPTIONS]),
+            ),
+            pystray.MenuItem(
+                "重试策略",
+                pystray.Menu(*[retry_item(k, lbl) for k, lbl in RETRY_MODE_OPTIONS]),
             ),
             pystray.MenuItem(
                 "粘贴后剪贴板",

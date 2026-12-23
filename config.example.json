@@ -7,6 +7,7 @@
   "show_pill": true,
   "restore_clipboard": true,
   "strip_emoji": false,
+  "retry_mode": "long_auto",
   "use_system_proxy": false,
   "min_seconds": 0.35,
   "max_seconds": 120.0,
