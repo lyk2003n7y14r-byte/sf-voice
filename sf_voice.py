@@ -38,6 +38,7 @@ DEFAULT_CONFIG = {
     "api_key": "",
     "api_url": "https://api.siliconflow.cn/v1/audio/transcriptions",
     "model": "FunAudioLLM/SenseVoiceSmall",
+    "fallback_model": "",
     "mode": "toggle_mouse_x1",  # toggle_mouse_x1 | hold_mouse_x1 | toggle_f8 | hold_ralt
     "sound_cue": True,
     "show_pill": True,
@@ -448,6 +449,7 @@ def _sanitize_config(cfg: dict) -> dict:
     out["api_url"] = api_url
     model = str(out.get("model") or "").strip()
     out["model"] = model or DEFAULT_CONFIG["model"]
+    out["fallback_model"] = str(out.get("fallback_model") or "").strip()
     out["api_key"] = str(out.get("api_key") or "")
     out["min_seconds"] = _safe_float(out.get("min_seconds"), DEFAULT_CONFIG["min_seconds"], 0.05, 10.0)
     out["max_seconds"] = _safe_float(out.get("max_seconds"), DEFAULT_CONFIG["max_seconds"], 5.0, 600.0)
@@ -955,6 +957,7 @@ class VoiceApp:
             raise RuntimeError("未配置 api_key，请右键托盘打开配置文件填写")
         api_url = self.cfg.get("api_url", DEFAULT_CONFIG["api_url"])
         model = self.cfg.get("model", DEFAULT_CONFIG["model"])
+        fallback_model = (self.cfg.get("fallback_model") or "").strip()
         use_proxy = bool(self.cfg.get("use_system_proxy", False))
         sess = self.session if use_proxy else self.direct_session
         max_attempts = 1 if self.cfg.get("retry_mode", "long_auto") == "manual" else 2
@@ -964,9 +967,15 @@ class VoiceApp:
             if req_id is not None and req_id != self.req_id:
                 raise RuntimeError("__CANCELLED__")
             cur_level = start_level + attempt
+            use_model = model
+            used_fallback = False
+            if cur_level >= 1 and fallback_model and fallback_model != model:
+                use_model = fallback_model
+                used_fallback = True
+                log.info("重试切换备选模型 (level=%d) -> %s", cur_level, use_model)
             timeout = self._calc_timeout(base_duration, cur_level)
-            if attempt == 1 and status_ref is not None:
-                status_ref[0] = "重试中"
+            if status_ref is not None and (attempt >= 1 or used_fallback):
+                status_ref[0] = "备选重试" if used_fallback else "重试中"
                 status_ref[1] = "#D29922"
             t_req = time.monotonic()
             try:
@@ -974,7 +983,7 @@ class VoiceApp:
                     api_url,
                     headers={"Authorization": f"Bearer {api_key}"},
                     files={"file": ("voice.wav", io.BytesIO(wav_bytes), "audio/wav")},
-                    data={"model": model},
+                    data={"model": use_model},
                     timeout=timeout,
                 )
                 if r.status_code == 200:
@@ -1307,6 +1316,12 @@ class VoiceApp:
         log.info("切换模型 -> %s", model_id)
         self.show_pill(f"已切模型：{label}", "#26A69A", 1800)
 
+    def _set_fallback_model(self, model_id: str, label: str):
+        self.cfg["fallback_model"] = model_id
+        save_config(self.cfg)
+        log.info("切换重试备选模型 -> %s", model_id or "(关闭)")
+        self.show_pill(f"备选模型：{label}", "#26A69A", 1800)
+
     def _resend_last_audio(self):
         with self.state_lock:
             if self.starting or self.recording or self.busy:
@@ -1416,6 +1431,14 @@ class VoiceApp:
                 radio=True,
             )
 
+        def fallback_item(model_id, label):
+            return pystray.MenuItem(
+                label,
+                lambda icon, item: self._set_fallback_model(model_id, label),
+                checked=lambda item: (self.cfg.get("fallback_model") or "") == model_id,
+                radio=True,
+            )
+
         def retry_item(mode_key, label):
             return pystray.MenuItem(
                 label,
@@ -1441,6 +1464,13 @@ class VoiceApp:
             pystray.MenuItem(
                 "识别模型",
                 pystray.Menu(*[model_item(mid, lbl) for mid, lbl in MODEL_OPTIONS]),
+            ),
+            pystray.MenuItem(
+                "重试备选模型",
+                pystray.Menu(
+                    fallback_item("", "关闭（重试仍用当前模型）"),
+                    *[fallback_item(mid, lbl) for mid, lbl in MODEL_OPTIONS],
+                ),
             ),
             pystray.MenuItem(
                 "重试策略",
