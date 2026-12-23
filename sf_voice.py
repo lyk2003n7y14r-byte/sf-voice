@@ -26,7 +26,7 @@ from pathlib import Path
 import pystray
 import requests
 import sounddevice as sd
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 from pynput import keyboard as pk
 from pynput import mouse as pm
 
@@ -320,7 +320,28 @@ def make_tray_icon(state: str = "idle") -> Image.Image:
 
 
 # -------------------- Floating Status Pill --------------------
+_PILL_KEY_COLOR = "#010203"
+_PILL_BG_RGBA = (24, 28, 34, 232)
+
+
+def _make_pill_image(w: int, h: int, fill=(24, 28, 34, 255), chroma=(1, 2, 3, 255)) -> Image.Image:
+    # 4 倍超采样抗锯齿圆角胶囊，只在启动/尺寸变化时画一次，零常驻性能损耗
+    scale = 4
+    img = Image.new("RGBA", (w * scale, h * scale), chroma)
+    d = ImageDraw.Draw(img)
+    r = (h * scale) // 2
+    d.rounded_rectangle(
+        (scale, scale, w * scale - scale - 1, h * scale - scale - 1),
+        radius=r,
+        fill=fill,
+    )
+    return img.resize((w, h), Image.Resampling.LANCZOS)
+
+
 class StatusPill:
+    FIXED_W = 128
+    FIXED_H = 28
+
     def __init__(self):
         self.cmd_q: queue.Queue = queue.Queue()
         self.ready = threading.Event()
@@ -335,20 +356,44 @@ class StatusPill:
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         try:
-            root.attributes("-alpha", 0.86)
+            root.attributes("-transparentcolor", _PILL_KEY_COLOR)
         except Exception:
             pass
-        bg = "#181C22"
-        root.configure(bg=bg)
+        try:
+            root.attributes("-alpha", 0.90)
+        except Exception:
+            pass
+        root.configure(bg=_PILL_KEY_COLOR)
 
-        frame = tk.Frame(root, bg=bg, padx=10, pady=4, highlightthickness=0)
-        frame.pack()
+        canvas = tk.Canvas(
+            root,
+            width=self.FIXED_W,
+            height=self.FIXED_H,
+            bg=_PILL_KEY_COLOR,
+            highlightthickness=0,
+            bd=0,
+        )
+        canvas.pack()
 
-        dot = tk.Label(frame, text="●", bg=bg, fg="#26A69A", font=("Microsoft YaHei UI", 8))
-        dot.pack(side=tk.LEFT, padx=(0, 5))
+        bg_cache: dict[tuple[int, int], ImageTk.PhotoImage] = {}
 
-        label = tk.Label(frame, text="", bg=bg, fg="#ECEFF4", font=("Microsoft YaHei UI", 9))
-        label.pack(side=tk.LEFT)
+        def get_bg_photo(w: int, h: int) -> ImageTk.PhotoImage:
+            key = (w, h)
+            if key not in bg_cache:
+                img = _make_pill_image(w, h, fill=(24, 28, 34, 255), chroma=(1, 2, 3, 255))
+                bg_cache[key] = ImageTk.PhotoImage(img)
+            return bg_cache[key]
+
+        bg_item = canvas.create_image(0, 0, anchor="nw", image=get_bg_photo(self.FIXED_W, self.FIXED_H))
+        dot_item = canvas.create_oval(13, 10, 21, 18, fill="#26A69A", outline="")
+        txt_item = canvas.create_text(
+            28,
+            self.FIXED_H // 2,
+            anchor="w",
+            text="",
+            fill="#ECEFF4",
+            font=("Microsoft YaHei UI", 9),
+        )
 
         root.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
@@ -374,19 +419,24 @@ class StatusPill:
                     if action == "hide":
                         root.withdraw()
                     elif action == "show":
-                        dot.configure(fg=color)
-                        label.configure(text=text)
-                        root.update_idletasks()
-                        w = root.winfo_reqwidth()
-                        h = root.winfo_reqheight()
+                        canvas.itemconfigure(dot_item, fill=color)
+                        canvas.itemconfigure(txt_item, text=text)
+                        bbox = canvas.bbox(txt_item)
+                        tw = (bbox[2] - bbox[0]) if bbox else 48
+                        # 按当前文字精准贴合宽，点与文字整体绝对居中；去掉长点点点后不再频繁抖动
+                        w = min(360, max(76, tw + 36))
+                        h = self.FIXED_H
+                        canvas.configure(width=w, height=h)
+                        canvas.itemconfigure(bg_item, image=get_bg_photo(w, h))
+                        canvas.coords(dot_item, 12, (h - 8) // 2, 20, (h + 8) // 2)
+                        canvas.coords(txt_item, 26, h // 2)
                         sw = root.winfo_screenwidth()
                         sh = root.winfo_screenheight()
                         x = (sw - w) // 2
-                        y = sh - h - 56
+                        y = sh - h - 54
                         root.geometry(f"{w}x{h}+{x}+{y}")
                         root.deiconify()
                         make_window_noactivate(hwnd)
-                        apply_rounded_region(hwnd, w, h, radius=h)
                         if auto_hide_ms > 0:
                             self._hide_after_id = root.after(auto_hide_ms, root.withdraw)
             except queue.Empty:
@@ -429,6 +479,8 @@ class VoiceApp:
         self.last_duration = 0.0
         self.req_id = 0
         self.pending_retry = False
+        self.retry_level = 0
+        self.rec_stop_ev: threading.Event | None = None
         self.icons = {
             "idle": make_tray_icon("idle"),
             "recording": make_tray_icon("recording"),
@@ -495,7 +547,9 @@ class VoiceApp:
 
         self.set_tray_state("recording")
         self.beep("start")
-        self.show_pill("录音中", "#FF5C5C", 0)
+        rec_ev = threading.Event()
+        self.rec_stop_ev = rec_ev
+        self._start_recording_pulse(rec_ev)
         log.info("开始录音 (mode=%s)", self.cfg.get("mode"))
 
         # Safety max duration watcher
@@ -510,6 +564,16 @@ class VoiceApp:
 
         threading.Thread(target=_watchdog, daemon=True).start()
 
+    def _start_recording_pulse(self, stop_ev: threading.Event):
+        colors = ("#FF4D4F", "#8A2C30")
+        def _pulse():
+            i = 0
+            while not stop_ev.is_set() and self.recording:
+                self.show_pill("录音中", colors[i % 2], 0)
+                i += 1
+                stop_ev.wait(0.48)
+        threading.Thread(target=_pulse, daemon=True).start()
+
     def stop_and_transcribe(self):
         with self.state_lock:
             if not self.recording:
@@ -523,6 +587,9 @@ class VoiceApp:
             self.audio_chunks = []
             stream = self.stream
             self.stream = None
+            if self.rec_stop_ev is not None:
+                self.rec_stop_ev.set()
+                self.rec_stop_ev = None
 
         if stream is not None:
             try:
@@ -557,19 +624,21 @@ class VoiceApp:
         buf.seek(0)
         return buf
 
-    def _calc_timeout(self, duration: float) -> float:
-        # 短句不等久，长段适当放宽（5s→6.5s，15s→11.5s，30s→19s，封顶25s）
-        max_cap = float(self.cfg.get("timeout_seconds", 25.0))
-        return round(min(max_cap, max(6.0, duration * 0.5 + 4.0)), 1)
+    def _calc_timeout(self, duration: float, level: int = 0) -> float:
+        # 基于 38 条实测日志：P50=0.92s、P75=2.95s、P90=12.55s，耗时几乎与语音长度无关（纯队列抖动）
+        # 因此改为：首次 14s（覆盖 >90% 请求）→ 自动重试 28s → 手动再重发封顶 60s
+        if level <= 0:
+            return 14.0
+        if level == 1:
+            return 28.0
+        return 60.0
 
-    def _post_audio(self, wav_bytes: bytes, timeout: float | None = None, req_id: int | None = None) -> dict:
+    def _post_audio(self, wav_bytes: bytes, base_duration: float = 5.0, start_level: int = 0, req_id: int | None = None, status_ref: list | None = None) -> dict:
         api_key = (self.cfg.get("api_key") or "").strip()
         if not api_key:
             raise RuntimeError("未配置 api_key，请右键托盘打开配置文件填写")
         api_url = self.cfg.get("api_url", DEFAULT_CONFIG["api_url"])
         model = self.cfg.get("model", DEFAULT_CONFIG["model"])
-        if timeout is None:
-            timeout = float(self.cfg.get("timeout_seconds", 25.0))
         use_proxy = bool(self.cfg.get("use_system_proxy", False))
         proxies = None if use_proxy else {"http": None, "https": None}
 
@@ -577,8 +646,11 @@ class VoiceApp:
         for attempt in range(2):
             if req_id is not None and req_id != self.req_id:
                 raise RuntimeError("__CANCELLED__")
-            if attempt == 1:
-                self.show_pill("重试中", "#D29922", 0)
+            cur_level = start_level + attempt
+            timeout = self._calc_timeout(base_duration, cur_level)
+            if attempt == 1 and status_ref is not None:
+                status_ref[0] = "重试中"
+                status_ref[1] = "#D29922"
             try:
                 r = self.session.post(
                     api_url,
@@ -608,15 +680,43 @@ class VoiceApp:
                     continue
         raise RuntimeError(f"网络异常: {last_err}")
 
+    def _start_wait_ticker(self, t0: float, req_id: int | None, status_ref: list, stop_ev: threading.Event):
+        pulse_map = {
+            "#4A90E2": ("#4A90E2", "#264B75"),
+            "#D29922": ("#D29922", "#6E5012"),
+        }
+        def _tick():
+            i = 0
+            while not stop_ev.is_set():
+                if req_id is not None and req_id != self.req_id:
+                    return
+                elapsed = int(time.monotonic() - t0)
+                base_col = status_ref[1]
+                colors = pulse_map.get(base_col, (base_col, base_col))
+                self.show_pill(f"{status_ref[0]} {elapsed}s", colors[i % 2], 0)
+                i += 1
+                stop_ev.wait(0.48)
+        threading.Thread(target=_tick, daemon=True).start()
+
     def _do_transcribe(self, pcm_bytes: bytes, duration: float, my_req_id: int | None = None):
         # 只保留最近一段音频在内存（30s ≈ 0.9MB），方便失败后一键重发
         self.last_pcm = pcm_bytes
         self.last_duration = duration
+        stop_ev = threading.Event()
+        start_lvl = self.retry_level
+        status_ref = ["重试中" if start_lvl > 0 else "识别中", "#D29922" if start_lvl > 0 else "#4A90E2"]
         try:
             t0 = time.monotonic()
-            timeout = self._calc_timeout(duration)
+            self._start_wait_ticker(t0, my_req_id, status_ref, stop_ev)
             wav_buf = self._build_wav_bytes(pcm_bytes)
-            data = self._post_audio(wav_buf.getvalue(), timeout=timeout, req_id=my_req_id)
+            data = self._post_audio(
+                wav_buf.getvalue(),
+                base_duration=duration,
+                start_level=start_lvl,
+                req_id=my_req_id,
+                status_ref=status_ref,
+            )
+            stop_ev.set()
 
             # 若等待期间被用户手动取消/重发，丢弃过期结果，避免重复粘贴
             with self.state_lock:
@@ -630,6 +730,7 @@ class VoiceApp:
             log.info("识别完成 %.2fs -> 耗时 %.2fs -> 字数 %d", duration, cost, len(text))
 
             self.pending_retry = False
+            self.retry_level = 0
             if text:
                 self.last_text = text
                 ok = paste_text_at_cursor(text, bool(self.cfg.get("restore_clipboard", True)))
@@ -648,10 +749,12 @@ class VoiceApp:
                 if my_req_id is not None and my_req_id != self.req_id:
                     return
                 self.pending_retry = True
+                self.retry_level = min(3, self.retry_level + 1)
             log.error("转写失败: %s", e)
             self.beep("err")
             self.show_pill(f"{e}·再按重发", "#E5534B", 2800)
         finally:
+            stop_ev.set()
             with self.state_lock:
                 if my_req_id is None or my_req_id == self.req_id:
                     self.busy = False
@@ -760,6 +863,7 @@ class VoiceApp:
     def _discard_retry(self):
         with self.state_lock:
             self.pending_retry = False
+            self.retry_level = 0
         self.show_pill("已放弃重发·下次录新句", "#26A69A", 1400)
 
     def _copy_last_text(self):
