@@ -1070,6 +1070,8 @@ class VoiceApp:
 
             raw_text = data.get("text") or ""
             text = clean_asr_text(raw_text) if self.cfg.get("strip_emoji", False) else raw_text.strip()
+            # 去掉识别结果末尾多余的中文句号（保留问号/感叹号与句中标点）
+            text = text.rstrip("。").strip()
             cost = time.monotonic() - t0
             log.info("识别完成 %.2fs -> 耗时 %.2fs -> 字数 %d", duration, cost, len(text))
 
