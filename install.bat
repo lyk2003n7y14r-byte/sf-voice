@@ -24,9 +24,12 @@ if not exist "%~dp0config.json" (
     echo 已生成 config.json，正在用记事本打开，请填入你的硅基流动 API Key 并保存。
     start "" notepad "%~dp0config.json"
 ) else (
-    python -c "import json, sys; cfg = json.load(open(r'%~dp0config.json', encoding='utf-8')); sys.exit(0 if (cfg.get('api_key') or '').strip() else 1)" 2>nul
-    if errorlevel 1 (
+    python -c "import json, sys; cfg = json.load(open(sys.argv[1], encoding='utf-8')); sys.exit(0 if (cfg.get('api_key') or '').strip() else 2)" "%~dp0config.json" 2>nul
+    if errorlevel 2 (
         echo 检测到 config.json 中的 api_key 为空，正在用记事本打开，请填写并保存。
+        start "" notepad "%~dp0config.json"
+    ) else if errorlevel 1 (
+        echo config.json 格式有误或无法读取，正在用记事本打开供你检查修复。
         start "" notepad "%~dp0config.json"
     ) else (
         echo 已检测到现有 config.json（已配置 api_key），跳过覆盖。

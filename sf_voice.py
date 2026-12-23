@@ -260,42 +260,43 @@ def _set_clipboard_text_with_seq(text: str) -> tuple[bool, int]:
 
 
 def send_unicode_text(text: str, check_can_paste=None) -> str:
-    """不碰剪贴板，通过 SendInput(KEYEVENTF_UNICODE) 直接注入文本（含 emoji UTF-16 代理对）。
+    """不碰剪贴板，通过 SendInput(KEYEVENTF_UNICODE) 直接注入文本（按完整字符分批，换行转空格防误发送）。
     返回 'ok' | 'cancelled' | 'focus_changed' | 'partial' | 'send_error'。
     """
     if not text:
         return "ok"
-    if check_can_paste is not None:
-        reason = check_can_paste()
-        if reason:
-            return reason
+    # 避免聊天框/终端中换行直接触发发送或执行命令
+    normalized = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    events: list[tuple[int, int, int]] = []  # (wVk, wScan, dwFlags)
+    # 按完整 Unicode 字符组批（不拆分 UTF-16 代理对和 Down/Up 配对），每批最多 ~32 个字符
+    batches: list[list[tuple[int, int, int]]] = []
+    cur_batch: list[tuple[int, int, int]] = []
     for ch in normalized:
-        if ch == "\n":
-            events.append((VK_RETURN, 0, 0))
-            events.append((VK_RETURN, 0, KEYEVENTF_KEYUP))
-        else:
-            raw = ch.encode("utf-16-le")
-            units = struct.unpack(f"<{len(raw) // 2}H", raw)
-            for u in units:
-                events.append((0, u, KEYEVENTF_UNICODE))
-                events.append((0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        raw = ch.encode("utf-16-le")
+        units = struct.unpack(f"<{len(raw) // 2}H", raw)
+        char_events: list[tuple[int, int, int]] = []
+        for u in units:
+            char_events.append((0, u, KEYEVENTF_UNICODE))
+            char_events.append((0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        if cur_batch and len(cur_batch) + len(char_events) > 64:
+            batches.append(cur_batch)
+            cur_batch = []
+        cur_batch.extend(char_events)
+    if cur_batch:
+        batches.append(cur_batch)
 
-    if not events:
+    if not batches:
         return "ok"
 
-    # 分批注入（每批最多 64 个事件 = 32 个代码单元），方便中途响应取消/切窗
-    batch_size = 64
     sent_total = 0
-    for i in range(0, len(events), batch_size):
-        if check_can_paste is not None and sent_total > 0:
+    for chunk in batches:
+        if check_can_paste is not None:
             reason = check_can_paste()
             if reason:
-                log.warning("Unicode 注入中途中断 (%s, sent=%d/%d)", reason, sent_total, len(events))
+                if sent_total == 0:
+                    return reason
+                log.warning("Unicode 注入中途中断 (%s, sent=%d)", reason, sent_total)
                 return "partial"
-        chunk = events[i : i + batch_size]
         inputs = (INPUT * len(chunk))()
         for idx, (vk, scan, flags) in enumerate(chunk):
             inputs[idx].type = INPUT_KEYBOARD
@@ -303,7 +304,7 @@ def send_unicode_text(text: str, check_can_paste=None) -> str:
         sent = int(user32.SendInput(len(chunk), ctypes.byref(inputs), ctypes.sizeof(INPUT)))
         sent_total += sent
         if sent != len(chunk):
-            log.warning("Unicode SendInput 未完整注入 (sent=%d/%d, total=%d/%d)", sent, len(chunk), sent_total, len(events))
+            log.warning("Unicode SendInput 未完整注入 (sent=%d/%d, total=%d)", sent, len(chunk), sent_total)
             return "partial" if sent_total > 0 else "send_error"
     return "ok"
 
@@ -524,28 +525,37 @@ def _make_pill_image(
     chroma=(1, 2, 3, 255),
     bottom_accent=None,
 ) -> Image.Image:
-    # 4 倍超采样抗锯齿圆角胶囊，只在启动/尺寸变化时画一次，零常驻性能损耗
+    # 先用超采样生成形状蒙版，再二值化裁剪到精确透明键 chroma，彻底杜绝 Lanczos 振铃黑点/黑边
     scale = 4
-    img = Image.new("RGBA", (w * scale, h * scale), chroma)
-    d = ImageDraw.Draw(img)
+    mask_hi = Image.new("L", (w * scale, h * scale), 0)
+    md = ImageDraw.Draw(mask_hi)
     r = (h * scale) // 2
-    d.rounded_rectangle(
-        (scale, scale, w * scale - scale - 1, h * scale - scale - 1),
+    md.rounded_rectangle(
+        (0, 0, w * scale - 1, h * scale - 1),
         radius=r,
-        fill=fill,
+        fill=255,
     )
+    mask = mask_hi.resize((w, h), Image.Resampling.BILINEAR)
+
+    # 内部底图（含可选免费模型绿条）画在纯 fill 底上，不与 chroma 混色
+    inner = Image.new("RGBA", (w * scale, h * scale), fill)
     if bottom_accent is not None:
-        # 仅在底部平直中段画柔和亮条，不碰圆角透明色边缘，避免 Lanczos 混色黑边
+        idraw = ImageDraw.Draw(inner)
         pad_x = max(r, w * scale // 5)
-        bar_y1 = h * scale - scale - 7
-        bar_y2 = h * scale - scale - 2
+        bar_y1 = h * scale - 10
+        bar_y2 = h * scale - 4
         if w * scale - pad_x > pad_x:
-            d.rounded_rectangle(
+            idraw.rounded_rectangle(
                 (pad_x, bar_y1, w * scale - pad_x, bar_y2),
                 radius=3,
                 fill=bottom_accent,
             )
-    return img.resize((w, h), Image.Resampling.LANCZOS)
+    inner_1x = inner.resize((w, h), Image.Resampling.BILINEAR)
+
+    out = Image.new("RGBA", (w, h), chroma)
+    bin_mask = mask.point(lambda p: 255 if p >= 128 else 0)
+    out.paste(inner_1x, (0, 0), bin_mask)
+    return out
 
 
 _PILL_FREE_FILL = (20, 44, 34, 255)
@@ -1078,23 +1088,31 @@ class VoiceApp:
                         return "cancelled"
                     if target_hwnd:
                         cur_hwnd = int(user32.GetForegroundWindow() or 0)
-                        if cur_hwnd and cur_hwnd != target_hwnd:
+                        if not cur_hwnd or cur_hwnd != target_hwnd:
                             return "focus_changed"
                     return ""
 
                 res = send_unicode_text(text, check_can_paste=_check_paste)
-                if res == "ok":
-                    with self.state_lock:
+                with self.state_lock:
+                    if my_req_id is not None and my_req_id != self.req_id:
+                        log.info("注入结果返回前已取消，忽略状态更新 (req_id=%s, res=%s)", my_req_id, res)
+                        return
+                    if res == "ok":
                         self.pending_paste_text = ""
                         self.pending_paste_expire = 0.0
+                    elif res in ("focus_changed", "send_error"):
+                        self.pending_paste_text = text
+                        self.pending_paste_expire = time.monotonic() + PENDING_PASTE_TTL
+                    elif res == "partial":
+                        self.pending_paste_text = ""
+                        self.pending_paste_expire = 0.0
+
+                if res == "ok":
                     self.beep("done")
                     self.show_pill("已发送", "#3FB950", 750)
                 elif res == "cancelled":
                     log.info("提交前已取消，跳过注入 (req_id=%s)", my_req_id)
                 elif res == "focus_changed":
-                    with self.state_lock:
-                        self.pending_paste_text = text
-                        self.pending_paste_expire = time.monotonic() + PENDING_PASTE_TTL
                     auto_copied = bool(self.cfg.get("auto_copy_on_fail", False)) and set_clipboard_text(text)
                     if auto_copied:
                         log.info("识别期间窗口已切换，已自动写入剪贴板并内存暂存 %.0fs", PENDING_PASTE_TTL)
@@ -1104,16 +1122,10 @@ class VoiceApp:
                         self.show_pill("已切窗口·点框后按热键补写", "#D29922", 3200)
                     self.beep("done")
                 elif res == "partial":
-                    with self.state_lock:
-                        self.pending_paste_text = ""
-                        self.pending_paste_expire = 0.0
                     auto_copied = bool(self.cfg.get("auto_copy_on_fail", False)) and set_clipboard_text(text)
                     self.beep("err")
                     self.show_pill("注入未完成·已存剪贴板" if auto_copied else "注入未完成·可右键打捞", "#E5534B", 2600)
                 else:
-                    with self.state_lock:
-                        self.pending_paste_text = text
-                        self.pending_paste_expire = time.monotonic() + PENDING_PASTE_TTL
                     auto_copied = bool(self.cfg.get("auto_copy_on_fail", False)) and set_clipboard_text(text)
                     self.beep("err")
                     self.show_pill("未注入·已存剪贴板/按热键补写" if auto_copied else "未注入·点框后按热键补写", "#E5534B", 2800)
@@ -1138,48 +1150,87 @@ class VoiceApp:
                     self.busy = False
                     self.set_tray_state("idle")
 
-    def _flush_pending_paste(self, text: str):
-        # 短暂等待确保焦点稳定
-        time.sleep(0.03)
-        res = send_unicode_text(text)
-        if res == "ok":
-            log.info("已完成待补写文本注入（字数 %d）", len(text))
-            self.beep("done")
-            self.show_pill("已补写", "#3FB950", 900)
-        else:
-            log.warning("待补写文本注入结果: %s", res)
-            self.beep("err")
-            self.show_pill("补写未完成·可右键打捞", "#E5534B", 2400)
+    def _flush_pending_paste(self, text: str, target_hwnd: int, flush_req_id: int):
+        try:
+            # 短暂等待确保焦点稳定
+            time.sleep(0.03)
+
+            def _check_flush():
+                if flush_req_id != self.req_id:
+                    return "cancelled"
+                if target_hwnd:
+                    cur_hwnd = int(user32.GetForegroundWindow() or 0)
+                    if not cur_hwnd or cur_hwnd != target_hwnd:
+                        return "focus_changed"
+                return ""
+
+            res = send_unicode_text(text, check_can_paste=_check_flush)
+            if res == "ok":
+                log.info("已完成待补写文本注入（字数 %d）", len(text))
+                self.beep("done")
+                self.show_pill("已补写", "#3FB950", 900)
+            elif res == "cancelled":
+                log.info("补写前已取消")
+            elif res == "focus_changed":
+                with self.state_lock:
+                    if flush_req_id == self.req_id:
+                        self.pending_paste_text = text
+                        self.pending_paste_expire = time.monotonic() + PENDING_PASTE_TTL
+                self.show_pill("窗口已变·请点框后再按热键", "#D29922", 2200)
+            else:
+                log.warning("待补写文本注入结果: %s", res)
+                self.beep("err")
+                self.show_pill("补写未完成·可右键打捞", "#E5534B", 2400)
+        finally:
+            with self.state_lock:
+                if flush_req_id == self.req_id:
+                    self.busy = False
+                    self.set_tray_state("idle")
 
     def toggle_recording(self):
         pending_text = ""
+        flush_hwnd = 0
+        flush_req_id = 0
+        cancelled_start = False
+        cancelled_busy = False
         with self.state_lock:
             is_starting = self.starting
             is_rec = self.recording
             is_busy = self.busy
-            if not is_starting and not is_rec and not is_busy and self.pending_paste_text:
-                if time.monotonic() < self.pending_paste_expire:
-                    pending_text = self.pending_paste_text
-                self.pending_paste_text = ""
-                self.pending_paste_expire = 0.0
-            should_retry = self.pending_retry and (self.last_pcm is not None)
-        if is_starting:
-            with self.state_lock:
+            if is_starting:
                 self.cancel_start = True
-            log.info("开麦期间收到停止指令，已标记取消")
-        elif is_rec:
-            self.stop_and_transcribe()
-        elif is_busy:
-            # 识别中再按一下：取消当前等待并保留音频，下次按侧键直接重发
-            with self.state_lock:
+                cancelled_start = True
+            elif is_rec:
+                pass
+            elif is_busy:
                 self.req_id += 1
                 self.busy = False
                 self.pending_retry = self.last_pcm is not None
+                cancelled_busy = True
+            elif self.pending_paste_text:
+                if time.monotonic() < self.pending_paste_expire:
+                    pending_text = self.pending_paste_text
+                    flush_hwnd = int(user32.GetForegroundWindow() or 0)
+                    self.busy = True
+                    self.req_id += 1
+                    flush_req_id = self.req_id
+                self.pending_paste_text = ""
+                self.pending_paste_expire = 0.0
+            should_retry = (not cancelled_start) and (not is_rec) and (not cancelled_busy) and (not pending_text) and self.pending_retry and (self.last_pcm is not None)
+        if cancelled_start:
+            log.info("开麦期间收到停止指令，已标记取消")
+        elif is_rec:
+            self.stop_and_transcribe()
+        elif cancelled_busy:
             log.info("用户取消当前识别等待，已保留音频待重发")
             self.set_tray_state("idle")
             self.show_pill("已暂停·再按重发", "#D29922", 1800)
         elif pending_text:
-            threading.Thread(target=self._flush_pending_paste, args=(pending_text,), daemon=True).start()
+            threading.Thread(
+                target=self._flush_pending_paste,
+                args=(pending_text, flush_hwnd, flush_req_id),
+                daemon=True,
+            ).start()
         elif should_retry:
             self._resend_last_audio()
         else:
