@@ -1591,6 +1591,61 @@ def run_selftest() -> int:
     return 0 if ok else 1
 
 
+def prompt_api_key_if_missing(cfg: dict):
+    """若 api_key 为空，启动时弹出简洁图形窗口让用户直接粘贴保存（无需手改 JSON）。"""
+    if (cfg.get("api_key") or "").strip():
+        return
+    try:
+        win = tk.Tk()
+        win.title("sf-voice 首次配置")
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        win.configure(padx=18, pady=14)
+
+        tk.Label(
+            win,
+            text="检测到尚未填写硅基流动 (SiliconFlow) API Key：\n粘贴到下方即可自动保存（免费模型无需付费）。",
+            justify="left",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(anchor="w", pady=(0, 8))
+
+        entry_var = tk.StringVar()
+        entry = tk.Entry(win, textvariable=entry_var, width=48, show="*", font=("Consolas", 10))
+        entry.pack(fill="x", pady=(0, 10))
+        entry.focus_set()
+
+        saved = {"ok": False}
+
+        def _on_save():
+            key = entry_var.get().strip()
+            if not key:
+                return
+            cfg["api_key"] = key
+            save_config(cfg)
+            saved["ok"] = True
+            win.destroy()
+
+        def _on_skip():
+            win.destroy()
+
+        btn_frame = tk.Frame(win)
+        btn_frame.pack(fill="x")
+        tk.Button(btn_frame, text="稍后再填", width=10, command=_on_skip).pack(side="right", padx=(6, 0))
+        tk.Button(btn_frame, text="保存并启动", width=12, command=_on_save).pack(side="right")
+        win.bind("<Return>", lambda _e: _on_save())
+        win.bind("<Escape>", lambda _e: _on_skip())
+
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        ww, wh = win.winfo_width(), win.winfo_height()
+        win.geometry(f"+{(sw - ww) // 2}+{(sh - wh) // 2}")
+        win.mainloop()
+        if saved["ok"]:
+            log.info("已通过首次配置弹窗保存 api_key")
+    except Exception as e:
+        log.warning("弹出首次配置窗口失败: %s", e)
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(run_selftest())
@@ -1598,5 +1653,7 @@ if __name__ == "__main__":
     if mutex is None:
         log.info("已有实例在运行，本次启动退出")
         sys.exit(0)
+    _boot_cfg = load_config()
+    prompt_api_key_if_missing(_boot_cfg)
     app = VoiceApp()
     app.run()
